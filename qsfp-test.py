@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 
-VERSION = 2
+VERSION = 3
 SYS = "/sys/class/net"
 PROC = "/proc/sys/net/ipv4/conf"
 NETS = ["10.254.200", "10.254.201"]     # 논리 인터페이스(rail)마다 하나씩, /30
@@ -39,6 +39,10 @@ LATE_NIC_SEC = 300
 BAD = ["rx_crc_errors_phy", "rx_symbol_err_phy", "rx_pcs_symbol_err_phy",
        "rx_in_range_len_errors_phy", "link_down_events_phy"]
 CORRECTED = "rx_corrected_bits_phy"
+# 판정에는 쓰지 않는 참고용. 신호는 정상인데 전송이 실패할 때 원인을 좁히는 데 쓴다
+FLOW = ["rx_discards_phy", "tx_discards_phy", "rx_out_of_buffer", "rx_pause_ctrl_phy", "tx_pause_ctrl_phy"]
+RDMA_HW = ["local_ack_timeout_err", "packet_seq_err", "out_of_sequence", "rnr_nak_retry_err",
+           "roce_adp_retrans", "out_of_buffer"]
 LANES = [f"rx_err_lane_{i}_phy" for i in range(4)]
 
 LOG = None
@@ -295,6 +299,20 @@ class Node:
     def count(self):
         return counters(self.rails[0])
 
+    def flow(self):
+        """rail 별 패킷 폐기/재전송 카운터."""
+        res = {}
+        for i, n in enumerate(self.rails):
+            out = run("ethtool", "-S", n["if"])[1]
+            for k, v in re.findall(r"^\s*(\w+): (\d+)", out, re.M):
+                if k in FLOW:
+                    res[f"rail{i} {k}"] = int(v)
+            for k in RDMA_HW:
+                v = read(f"{SYS}/{n['if']}/device/infiniband/{n['rdma']}/ports/1/hw_counters/{k}")
+                if v.isdigit():
+                    res[f"rail{i} {k}"] = int(v)
+        return res
+
     def start(self, role, rails, seconds, both, base):
         """ib_write_bw 를 rail 마다 하나씩 동시에 실행. 데이터는 send -> recv 로 흐른다."""
         self.kill()
@@ -333,20 +351,26 @@ class Node:
             why = f"종료 코드 {p.returncode}" if i in ended else "시간 초과(응답 없음)"
             # 오류 내용은 stderr 에 있다. 표준 출력은 비어 있을 때만 참고용으로 붙인다
             lines = [x.strip() for x in (err.strip() or out).splitlines() if x.strip(" -")]
+            if rows:
+                why += f" / 데이터 전송은 {rows[-1]} Gb/s 로 끝났고 마무리 단계에서 실패"
             res.append([0.0, " / ".join([why] + lines[-6:]), ended.get(i, limit)])
         self.procs = []
         return res
 
     def kill(self):
+        """남은 프로세스를 끝낸다. rail 마다 그 전의 상태를 돌려준다."""
+        res = []
         for p in self.procs:
-            if p.poll() is None:
+            code = p.poll()
+            if code is None:
                 p.kill()
-            p.communicate()
+            err = [x.strip() for x in p.communicate()[1].splitlines() if x.strip(" -")]
+            res.append(" / ".join(["계속 실행 중이었음" if code is None else f"종료 코드 {code}"] + err[-4:]))
         self.procs = []
-        return True
+        return res
 
 
-OPS = ("info", "count", "start", "wait", "kill")
+OPS = ("info", "count", "flow", "start", "wait", "kill")
 
 
 class Remote:
@@ -423,12 +447,14 @@ def bandwidth(sender, receiver, rails, seconds, both, base):
         time.sleep(2)           # 수신 쪽이 준비될 시간
         sender.start("send", rails, seconds, both, port)
         res = sender.wait(seconds)
-        receiver.kill()
+        if any(err for _, err, _ in res):
+            time.sleep(1)       # 수신 쪽이 스스로 끝날 시간
+        rx = receiver.kill()
         # 시작하자마자 전부 실패한 경우만 다시 시도. 도중에 끊긴 것은 케이블 문제일 수 있어 그대로 보고한다
         if attempt or not all(err and sec < 5 for _, err, sec in res):
             break
         say(f"  시작 실패, 한 번 다시 시도합니다: {res[0][1]}")
-    return res
+    return res, rx
 
 
 def client(node, args):
@@ -464,13 +490,18 @@ def client(node, args):
              ("server → client", peer, node, False, names["peer"]),
              ("양방향 동시", node, peer, True, None)]
     for k, (name, tx, rx, both, tx_name) in enumerate(tests):
-        res = bandwidth(tx, rx, rails, args.time, both, PERF_PORT + k * 10)
+        flow = node.flow(), peer.flow()
+        res, rx_state = bandwidth(tx, rx, rails, args.time, both, PERF_PORT + k * 10)
         total = sum(g for g, _, _ in res)
         errs = [(i, e, sec) for i, (_, e, sec) in enumerate(res) if e]
         detail = f"{total:.1f} Gb/s (" + " + ".join(f"{g:.1f}" for g, _, _ in res) + ")"
         if errs:
             for i, e, sec in errs:
                 report("FAIL", f"{name} rail{i}", f"{sec:.0f}초 뒤 중단: {e}")
+                report("INFO", f"{name} rail{i} 수신 쪽", rx_state[i])
+            for who, old, new in (("local", flow[0], node.flow()), ("peer", flow[1], peer.flow())):
+                diff = [f"{k} +{new[k] - old[k]}" for k in new if new[k] != old.get(k, new[k])]
+                report("INFO", f"재전송/폐기 카운터 {names[who]}", ", ".join(diff) or "변화 없음")
         elif both:
             report("INFO", name, detail + " 송수신 합계, 부하용이라 판정 안 함")
         else:
