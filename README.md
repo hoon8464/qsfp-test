@@ -44,7 +44,7 @@ sudo python3 qsfp-test.py client
 | ping | 손실 0% |
 | RDMA 대역폭 (방향별) | 175 Gb/s 이상 (NVIDIA 문서의 실측 예: 189.85) |
 | 오류 카운터 | 테스트 중 증가 0 |
-| FEC 보정 전 오류율 | 1e-5 미만 (아니면 WARN) |
+| FEC 보정 전 오류율 | 1e-5 미만 (아니면 WARN). 카운터 누적값이 0이면 판정하지 않고 INFO |
 
 175 Gb/s 와 1e-5 는 이 스크립트에서 정한 기준이며 `qsfp-test.py` 위쪽에서 바꿀 수 있습니다.
 

@@ -195,6 +195,10 @@ def judge_counters(before, after, seconds, speed):
         fixed = after[CORRECTED] - before[CORRECTED]
         ber = fixed / (seconds * speed * 1e6)
         lanes = [after[k] - before[k] for k in LANES if k in before and k in after]
+        if after[CORRECTED] == 0:       # 아주 깨끗한 것인지, 장비가 기록하지 않는 것인지 구분 불가
+            res.append(["INFO", "FEC 보정 전 오류율(BER)", "판정 안 함: 보정 카운터 누적값이 0 "
+                        "(장비가 기록하지 않는 것일 수 있음)"])
+            return res
         res.append(["PASS" if 0 <= ber < WARN_BER else "WARN", "FEC 보정 전 오류율(BER)",
                     f"{ber:.1e} (보정 {fixed} bit / {seconds:.0f}초"
                     + (f", 레인별 {lanes}" if lanes else "") + ")"])
