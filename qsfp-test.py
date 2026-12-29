@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 
-VERSION = 1
+VERSION = 2
 SYS = "/sys/class/net"
 PROC = "/proc/sys/net/ipv4/conf"
 NETS = ["10.254.200", "10.254.201"]     # 논리 인터페이스(rail)마다 하나씩, /30
@@ -308,25 +308,32 @@ class Node:
             if role == "send":
                 cmd.append(f"{NETS[i]}.{peer}")
             self.procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                               stderr=subprocess.STDOUT, text=True))
+                                               stderr=subprocess.PIPE, text=True))
+        self.started = time.time()
         return True
 
     def wait(self, seconds):
-        """[Gb/s, 오류 메시지] 를 rail 마다 하나씩."""
+        """rail 마다 [Gb/s, 오류 메시지, 실행된 시간(초)]."""
+        limit = int(seconds) + 20
+        ended = {}
+        while len(ended) < len(self.procs) and time.time() - self.started < limit:
+            for i, p in enumerate(self.procs):
+                if i not in ended and p.poll() is not None:
+                    ended[i] = time.time() - self.started
+            time.sleep(0.2)
         res = []
-        deadline = time.time() + int(seconds) + 20
-        for p in self.procs:
-            try:
-                out = p.communicate(timeout=max(1, deadline - time.time()))[0]
-            except subprocess.TimeoutExpired:
+        for i, p in enumerate(self.procs):
+            if i not in ended:
                 p.kill()
-                out = p.communicate()[0] + "\n시간 초과"
+            out, err = p.communicate()
             rows = re.findall(r"^\s*65536\s+\d+\s+[\d.]+\s+([\d.]+)\s+[\d.]+", out, re.M)
-            if p.returncode == 0 and rows:
-                res.append([float(rows[-1]), ""])
-            else:
-                tail = [x.strip() for x in out.splitlines() if x.strip(" -")]
-                res.append([0.0, " / ".join(tail[-3:]) or f"종료 코드 {p.returncode}"])
+            if i in ended and p.returncode == 0 and rows:
+                res.append([float(rows[-1]), "", ended[i]])
+                continue
+            why = f"종료 코드 {p.returncode}" if i in ended else "시간 초과(응답 없음)"
+            # 오류 내용은 stderr 에 있다. 표준 출력은 비어 있을 때만 참고용으로 붙인다
+            lines = [x.strip() for x in (err.strip() or out).splitlines() if x.strip(" -")]
+            res.append([0.0, " / ".join([why] + lines[-6:]), ended.get(i, limit)])
         self.procs = []
         return res
 
@@ -417,8 +424,10 @@ def bandwidth(sender, receiver, rails, seconds, both, base):
         sender.start("send", rails, seconds, both, port)
         res = sender.wait(seconds)
         receiver.kill()
-        if not any(err for _, err in res):
+        # 시작하자마자 전부 실패한 경우만 다시 시도. 도중에 끊긴 것은 케이블 문제일 수 있어 그대로 보고한다
+        if attempt or not all(err and sec < 5 for _, err, sec in res):
             break
+        say(f"  시작 실패, 한 번 다시 시도합니다: {res[0][1]}")
     return res
 
 
@@ -456,11 +465,12 @@ def client(node, args):
              ("양방향 동시", node, peer, True, None)]
     for k, (name, tx, rx, both, tx_name) in enumerate(tests):
         res = bandwidth(tx, rx, rails, args.time, both, PERF_PORT + k * 10)
-        total = sum(g for g, _ in res)
-        errs = [e for _, e in res if e]
-        detail = f"{total:.1f} Gb/s (" + " + ".join(f"{g:.1f}" for g, _ in res) + ")"
+        total = sum(g for g, _, _ in res)
+        errs = [(i, e, sec) for i, (_, e, sec) in enumerate(res) if e]
+        detail = f"{total:.1f} Gb/s (" + " + ".join(f"{g:.1f}" for g, _, _ in res) + ")"
         if errs:
-            report("FAIL", name, f"실행 오류: {errs[0]}")
+            for i, e, sec in errs:
+                report("FAIL", f"{name} rail{i}", f"{sec:.0f}초 뒤 중단: {e}")
         elif both:
             report("INFO", name, detail + " 송수신 합계, 부하용이라 판정 안 함")
         else:
