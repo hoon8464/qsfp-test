@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 
-VERSION = 3
+VERSION = 4
 SYS = "/sys/class/net"
 PROC = "/proc/sys/net/ipv4/conf"
 NETS = ["10.254.200", "10.254.201"]     # 논리 인터페이스(rail)마다 하나씩, /30
@@ -219,7 +219,9 @@ class TempNetwork:
     def __init__(self, rails, me, undo):
         self.rails, self.me, self.undo = rails, me, undo
         self.stop = threading.Event()
+        self.lost = 0           # 테스트 중 IP 가 지워진 횟수
         self.check_conflict()
+        self.pause_nm()
         for r in rails:
             # 두 인터페이스가 같은 선에 물려 있어, 서로의 ARP 에 대신 답하지 않게 한다
             for key, val in (("arp_ignore", "1"), ("arp_announce", "2")):
@@ -233,6 +235,32 @@ class TempNetwork:
         self.assign(first=True)
         self.thread = threading.Thread(target=self.keep, daemon=True)
         self.thread.start()
+
+    def pause_nm(self):
+        """NetworkManager 는 DHCP 응답이 없으면 45초마다 IP 를 전부 지운다. 테스트 동안만 손을 떼게 한다."""
+        if not shutil.which("nmcli"):
+            return
+        states = dict(x.split(":", 1) for x in
+                      run("nmcli", "-t", "-f", "DEVICE,STATE", "device")[1].splitlines() if ":" in x)
+        paused = False
+        for r in self.rails:
+            if states.get(r["if"], "unmanaged") == "unmanaged":
+                continue
+            self.undo.append(["nmcli", "device", "set", r["if"], "managed", "yes"])
+            rc, out = run("nmcli", "device", "set", r["if"], "managed", "no")
+            if rc:
+                say(f"  주의: NetworkManager 를 멈추지 못했습니다 ({r['if']}): {out.strip()}")
+            paused = True
+        if not paused:
+            return
+        time.sleep(2)           # 기존 IP 정리가 끝날 시간
+        for r in self.rails:
+            run("ip", "link", "set", r["if"], "up")
+        for _ in range(40):
+            if all(carrier(r) for r in self.rails):
+                return
+            time.sleep(0.5)
+        die("NetworkManager 를 멈춘 뒤 링크가 다시 올라오지 않았습니다. 재부팅 후 다시 시도하세요.")
 
     @staticmethod
     def write(path, val):
@@ -261,9 +289,13 @@ class TempNetwork:
             if first and rc:
                 die(f"{r['if']} 에 IP 를 붙이지 못했습니다: {out.strip()}")
 
-    def keep(self):     # NetworkManager 가 IP 를 지우는 경우에 대비
-        while not self.stop.wait(2):
-            self.assign()
+    def keep(self):     # 다른 프로그램이 IP 를 지우면 기록하고 다시 붙인다
+        while not self.stop.wait(1):
+            for r, net in zip(self.rails, NETS):
+                rc, out = run("ip", "-4", "-o", "addr", "show", "dev", r["if"])
+                if rc or f" {net}.{self.me}/30 " not in out:
+                    self.lost += 1
+                    self.assign()
 
     def close(self):
         self.stop.set()
@@ -287,14 +319,17 @@ def cleanup(undo):
 class Node:
     """한 장비에서 하는 일. client 는 직접, 상대 장비 것은 TCP 로 호출한다."""
 
-    def __init__(self, rails, me):
-        self.rails, self.me = rails, me
+    def __init__(self, rails, me, net):
+        self.rails, self.me, self.net = rails, me, net
         self.procs = []
 
     def info(self):
         return {"version": VERSION, "host": socket.gethostname(), "rails": len(self.rails),
                 "checks": check_node(self.rails),
                 "speed": int(read(f"{SYS}/{self.rails[0]['if']}/speed", "0") or 0)}
+
+    def lost(self):
+        return self.net.lost
 
     def count(self):
         return counters(self.rails[0])
@@ -370,7 +405,7 @@ class Node:
         return res
 
 
-OPS = ("info", "count", "flow", "start", "wait", "kill")
+OPS = ("info", "count", "flow", "lost", "start", "wait", "kill")
 
 
 class Remote:
@@ -473,6 +508,7 @@ def client(node, args):
     rails = min(here["rails"], there["rails"])
     t0 = time.time()
     before = node.count(), peer.count()
+    lost = node.lost(), peer.lost()
 
     say(f"\n[2] ping (rail {rails}개)")
     for i in range(rails):
@@ -517,6 +553,12 @@ def client(node, args):
         say(f" {names[who]}")
         for r in judge_counters(b, a, seconds, info["speed"] or LINK_SPEED):
             report(*r)
+    lost = {"local": node.lost() - lost[0], "peer": peer.lost() - lost[1]}
+    for who, n in lost.items():
+        if n:
+            report("WARN", f"테스트용 IP {names[who]}", f"테스트 중 {n}번 지워짐")
+    if any(lost.values()):
+        say("\n※ 다른 프로그램이 테스트용 IP 를 지웠습니다. 위에 FAIL 이 있다면 케이블 문제가 아닐 수 있습니다.")
 
     if slow:
         say("\n※ 링크는 연결됐는데 속도가 크게 낮습니다. 케이블 불량보다 핫플러그 감속일 가능성이 있습니다.")
@@ -571,7 +613,7 @@ def main():
         else:
             me = 1 if args.mode == "server" else 2
             net = TempNetwork(rails, me, undo)
-            node = Node(rails, me)
+            node = Node(rails, me, net)
             if args.mode == "server":
                 serve(node)
             code = client(node, args)
