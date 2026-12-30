@@ -22,16 +22,16 @@ import sys
 import threading
 import time
 
-VERSION = 4
+VERSION = 5
 SYS = "/sys/class/net"
 PROC = "/proc/sys/net/ipv4/conf"
 NETS = ["10.254.200", "10.254.201"]     # 논리 인터페이스(rail)마다 하나씩, /30
 CTRL_PORT = 18600                       # 두 장비의 스크립트끼리 대화하는 TCP 포트
 PERF_PORT = 18610
 
-LINK_SPEED = 200000     # Mb/s
-PASS_GBPS = 175         # 한 방향 합계. NVIDIA 문서의 실측 예는 189.85
-SLOW_GBPS = 60          # 이보다 느리면 핫플러그 감속(약 1/8 속도) 의심
+# 링크 속도(Gb/s) 에 대한 비율. 200G 이면 175 / 60 Gb/s
+PASS_RATIO = 0.875      # 한 방향 합계 합격 기준. 200G 에서 NVIDIA 문서의 실측 예는 189.85
+SLOW_RATIO = 0.3        # 이보다 느리면 핫플러그 감속(약 1/8 속도) 의심
 WARN_BER = 1e-5         # FEC 보정 전 비트 오류율. RS-FEC 한계는 약 2.4e-4
 LATE_NIC_SEC = 300
 
@@ -140,7 +140,7 @@ def counters(nic):
     return {k: int(v) for k, v in re.findall(r"^\s*(\w+_phy): (\d+)", out, re.M)}
 
 
-def check_node(rails):
+def check_node(rails, want):
     """링크/케이블/PCIe 상태. [상태, 항목, 내용] 목록."""
     res = []
     n = rails[0]
@@ -150,8 +150,10 @@ def check_node(rails):
         res.append(["FAIL", "논리 인터페이스", f"{n['if']} 하나만 연결됨 (정상은 2개)"])
     for r in rails:
         speed = int(read(f"{SYS}/{r['if']}/speed", "0") or 0)
-        res.append(["PASS" if speed >= LINK_SPEED else "FAIL", f"링크 속도 {r['if']}",
-                    f"{speed // 1000} Gb/s"])
+        lanes = re.search(r"^\s*Lanes: (\d+)", run("ethtool", r["if"])[1], re.M)
+        res.append(["PASS" if speed == want * 1000 else "FAIL", f"링크 속도 {r['if']}",
+                    f"{speed // 1000} Gb/s" + (f", 레인 {lanes.group(1)}개" if lanes else "")
+                    + ("" if speed == want * 1000 else f" (기준 {want}. 케이블 규격이 다르면 --speed 로 지정)")])
         dev = f"{SYS}/{r['if']}/device"
         gts, width = read(f"{dev}/current_link_speed"), read(f"{dev}/current_link_width")
         ok = gts.startswith("32") and width == "4"
@@ -323,9 +325,9 @@ class Node:
         self.rails, self.me, self.net = rails, me, net
         self.procs = []
 
-    def info(self):
+    def info(self, want=200):
         return {"version": VERSION, "host": socket.gethostname(), "rails": len(self.rails),
-                "checks": check_node(self.rails),
+                "checks": check_node(self.rails, int(want)),
                 "speed": int(read(f"{SYS}/{self.rails[0]['if']}/speed", "0") or 0)}
 
     def lost(self):
@@ -494,7 +496,11 @@ def bandwidth(sender, receiver, rails, seconds, both, base):
 
 def client(node, args):
     peer = connect()
-    here, there = node.info(), peer.info()
+    here = node.info(args.speed)
+    try:
+        there = peer.info(args.speed)
+    except RuntimeError:        # 옛 버전은 속도 인자를 모른다
+        there = {"version": None}
     if there["version"] != VERSION:
         die("두 장비의 스크립트 버전이 다릅니다. 양쪽 모두 새로 받아 주세요.")
     names = {"local": f"client {here['host']}", "peer": f"server {there['host']}"}
@@ -522,6 +528,7 @@ def client(node, args):
 
     say(f"\n[3] RDMA 대역폭 (항목당 {args.time}초, rail {rails}개 동시)")
     slow = []
+    limit = args.speed * PASS_RATIO
     tests = [("client → server", node, peer, False, names["local"]),
              ("server → client", peer, node, False, names["peer"]),
              ("양방향 동시", node, peer, True, None)]
@@ -541,9 +548,9 @@ def client(node, args):
         elif both:
             report("INFO", name, detail + " 송수신 합계, 부하용이라 판정 안 함")
         else:
-            report("PASS" if total >= PASS_GBPS else "FAIL", name,
-                   detail + f", 기준 {PASS_GBPS} 이상")
-            if total < SLOW_GBPS:
+            report("PASS" if total >= limit else "FAIL", name,
+                   detail + f", 기준 {limit:g} 이상")
+            if total < args.speed * SLOW_RATIO:
                 slow.append(tx_name)
 
     say("\n[4] 테스트 중 신호 품질 (각 장비가 받은 쪽 기준)")
@@ -551,7 +558,7 @@ def client(node, args):
     seconds = time.time() - t0
     for who, info, b, a in (("local", here, before[0], after[0]), ("peer", there, before[1], after[1])):
         say(f" {names[who]}")
-        for r in judge_counters(b, a, seconds, info["speed"] or LINK_SPEED):
+        for r in judge_counters(b, a, seconds, info["speed"] or args.speed * 1000):
             report(*r)
     lost = {"local": node.lost() - lost[0], "peer": peer.lost() - lost[1]}
     for who, n in lost.items():
@@ -583,6 +590,8 @@ def main():
     ap.add_argument("-t", "--time", type=int, default=10, metavar="초",
                     help="대역폭 항목당 시간 (기본 10초, 항목 3개). client 에서만 지정")
     ap.add_argument("--port", type=int, choices=[0, 1], help="케이블을 두 개 꽂았을 때 테스트할 QSFP 포트")
+    ap.add_argument("--speed", type=int, choices=[100, 200], default=200,
+                    help="케이블의 링크 속도 Gb/s (기본 200). client 와 check 에서만 지정")
     args = ap.parse_args()
     if args.time < 3:
         ap.error("--time 은 3 이상이어야 합니다")
@@ -607,7 +616,7 @@ def main():
         rails = pick_rails(args.port, undo)
         if args.mode == "check":
             say()
-            for r in check_node(rails):
+            for r in check_node(rails, args.speed):
                 report(*r)
             code = finish()
         else:
